@@ -81,7 +81,7 @@ class ServiceTests(unittest.TestCase):
                 if cmd[0] == app.FFMPEG:
                     pathlib.Path(d, 'fixed.mp4').write_bytes(b'converted')
                 return SimpleNamespace(returncode=0, stdout='', stderr='')
-            with patch.object(app, 'run', side_effect=fake_run), patch.object(app, 'video_codec', return_value='vp9'), patch.object(app, 'is_mp4', return_value=True):
+            with patch.object(app, 'run', side_effect=fake_run), patch.object(app, 'probe_media', return_value=(True, 'vp9', '', 'yuv420p', 'opus')), patch.object(app, 'is_mp4', return_value=True):
                 path, name = app.download('https://example.com/video', 1, 3, d)
             self.assertEqual(pathlib.Path(path).name, 'fixed.mp4')
             self.assertIn('--download-sections', commands[0])
@@ -119,7 +119,7 @@ class ServiceTests(unittest.TestCase):
                     elif cmd[0] == app.FFMPEG:
                         pathlib.Path(d, 'fixed.mp4').write_bytes(b'remuxed')
                     return SimpleNamespace(returncode=0, stdout='', stderr='')
-                with patch.object(app, 'run', side_effect=fake_run), patch.object(app, 'video_codec', return_value='h264'), patch.object(app, 'is_mp4', side_effect=[False, final_valid]):
+                with patch.object(app, 'run', side_effect=fake_run), patch.object(app, 'probe_media', return_value=(False, 'h264', '', 'yuv420p', 'aac')), patch.object(app, 'is_mp4', return_value=final_valid):
                     if final_valid:
                         path, name = app.download('https://example.com/video', None, None, d)
                         self.assertEqual(pathlib.Path(path).name, 'fixed.mp4')
