@@ -145,24 +145,44 @@ def threads_media(page, code):
                        "or temporarily unavailable; no unrelated video was downloaded.")
 
 
+THREADS_HOSTS = {"threads.com", "www.threads.com", "threads.net", "www.threads.net"}
+
+
+def threads_code(url):
+    """Post code from a canonical Threads post URL, else None."""
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme != "https" or parsed.hostname not in THREADS_HOSTS:
+        return None
+    # Post pages may carry one more segment: /media or a slug of the post text.
+    match = re.fullmatch(r"/(?:@[^/]+/post|t)/([A-Za-z0-9_-]+)(?:/[^/]*)?/?", parsed.path)
+    return match.group(1) if match else None
+
+
 def resolve_threads(url):
     parsed = urllib.parse.urlsplit(url)
-    if parsed.hostname not in {"threads.com", "www.threads.com", "threads.net", "www.threads.net"}:
+    if parsed.hostname not in THREADS_HOSTS:
         return url
-    match = re.fullmatch(r"/(?:@[^/]+/post|t)/([A-Za-z0-9_-]+)/?", parsed.path)
-    if not match:
-        raise RuntimeError("Please share the original Threads post link (@user/post/...), not a profile or short link.")
     clean = urllib.parse.urlunsplit(("https", "www.threads.com", parsed.path, "", ""))
+    # The app's share sheet sends /share/<id>, which redirects to the post.
+    is_share = re.fullmatch(r"/share/[A-Za-z0-9_-]+/?", parsed.path)
+    if not is_share and not threads_code(clean):
+        raise RuntimeError("This Threads link is not a post link. Open the post, tap Share, and try again.\n"
+                           f"Link received: {clean}")
     request = urllib.request.Request(clean, headers={
         "User-Agent": "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"})
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
+            final = response.geturl()
             page = response.read(8 * 1024 * 1024 + 1)
-        if len(page) > 8 * 1024 * 1024:
-            raise RuntimeError("Threads returned an oversized page")
     except (urllib.error.URLError, TimeoutError) as exc:
         raise RuntimeError("Could not read the public Threads post; please try again later.") from exc
-    return threads_media(page.decode("utf-8", errors="replace"), match.group(1))
+    if len(page) > 8 * 1024 * 1024:
+        raise RuntimeError("Threads returned an oversized page")
+    code = threads_code(final if is_share else clean)
+    if not code:
+        raise RuntimeError("This Threads share link did not lead to a post. It may be expired, deleted, "
+                           f"or a link to a profile.\nLink received: {clean}")
+    return threads_media(page.decode("utf-8", errors="replace"), code)
 
 
 def download(url, start, end, workdir):

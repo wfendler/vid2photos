@@ -43,3 +43,40 @@ class ThreadsTests(unittest.TestCase):
     def test_carousel(self):
         s=self.page([{'code':'target','media_type':8,'carousel_media':[self.post('item')]}])
         self.assertEqual(app.threads_media(s,'target'),'https://video.cdninstagram.com/example.mp4')
+
+    def resolve(self, url, final, posts):
+        with patch.object(app.urllib.request,'urlopen') as request:
+            response=request.return_value.__enter__.return_value
+            response.geturl.return_value=final
+            response.read.return_value=self.page(posts).encode()
+            return app.resolve_threads(url), request.call_args.args[0].full_url
+
+    def test_app_share_link_follows_redirect_to_exact_post(self):
+        posts=[self.post('other'), self.post('target','https://video.fbcdn.net/right.mp4')]
+        for url in ['https://www.threads.com/share/BAexample1/', 'https://www.threads.com/share/_example_2?x=y',
+                    'https://threads.net/share/BA-example']:
+            with self.subTest(url=url):
+                media, requested = self.resolve(
+                    url, 'https://www.threads.com/@example/post/target?xmt=tracking&slof=1', posts)
+                self.assertEqual(media,'https://video.fbcdn.net/right.mp4')
+                self.assertTrue(requested.startswith('https://www.threads.com/share/'))
+                self.assertNotIn('?', requested)
+
+    def test_share_link_not_leading_to_post(self):
+        for final in ['https://www.threads.com/share/BAexample1/', 'https://www.threads.com/@example',
+                      'https://evil.example/@example/post/target', 'http://www.threads.com/@example/post/target']:
+            with self.subTest(final=final), self.assertRaisesRegex(RuntimeError,'did not lead to a post'):
+                self.resolve('https://www.threads.com/share/BAexample1/', final, [self.post('target')])
+
+    def test_profile_rejected_without_request(self):
+        with patch.object(app.urllib.request,'urlopen') as request:
+            with self.assertRaisesRegex(RuntimeError,'not a post link(.|\n)*threads.com/@example'):
+                app.resolve_threads('https://www.threads.com/@example?xmt=tracking')
+            request.assert_not_called()
+
+    def test_post_link_with_slug_or_media_segment(self):
+        for tail in ['', '/', '/media', '/words-from-the-post/']:
+            url='https://www.threads.com/@example/post/target'+tail
+            with self.subTest(url=url):
+                self.assertEqual(self.resolve(url, url, [self.post('target')])[0],
+                                 'https://video.cdninstagram.com/example.mp4')
