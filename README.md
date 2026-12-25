@@ -54,3 +54,7 @@ Do not load a second service on the same port or replace an existing installatio
 Run offline tests with `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v`. They mock external programs and HTTP responses and neither contact a website nor start a listener.
 
 See [public-source preparation notes](docs/provenance.md) for the scope of this extraction. Licensed under the [MIT License](LICENSE).
+
+## Threads posts
+
+Public Threads canonical post links (`@user/post/<code>` and `/t/<code>`) use a small first-party-page resolver before yt-dlp. It reads public link-preview JSON, matches the exact post code (never a recommended post), and sends an HTTPS Meta CDN video URL through the normal MP4 pipeline. No third-party downloader, login cookies, or extra packages are used. Tracking query parameters are removed. Unavailable/private quoted attachments produce a specific instruction to share the original video post. Short links and profile pages are not supported. Threads can change its public data at any time.

@@ -8,6 +8,9 @@ import subprocess
 import sys
 import tempfile
 import urllib.parse
+import urllib.request
+import urllib.error
+from html.parser import HTMLParser
 import socketserver
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -81,8 +84,90 @@ def safe_filename(title):
     return name or "video"
 
 
+
+class _PageJSON(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.active = False
+        self.parts = []
+        self.documents = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "script":
+            self.active = dict(attrs).get("type") == "application/json"
+            self.parts = []
+
+    def handle_data(self, data):
+        if self.active:
+            self.parts.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "script" and self.active:
+            try:
+                self.documents.append(json.loads("".join(self.parts)))
+            except ValueError:
+                pass
+            self.active = False
+
+
+def _objects(value):
+    if isinstance(value, dict):
+        yield value
+        for child in value.values():
+            yield from _objects(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from _objects(child)
+
+
+def threads_media(page, code):
+    """Select only the requested post, never a recommendation or reply."""
+    parser = _PageJSON()
+    parser.feed(page)
+    posts = [v for doc in parser.documents for v in _objects(doc)
+             if v.get("code") == code and "media_type" in v]
+    for post in posts:
+        media = [post] + (post.get("carousel_media") or [])
+        videos = [v for item in media for v in (item.get("video_versions") or [])
+                  if isinstance(v, dict) and isinstance(v.get("url"), str)]
+        # Fail closed on arbitrary/unexpected media hosts from page data.
+        videos = [v for v in videos if urllib.parse.urlsplit(v["url"]).scheme == "https"
+                  and any((urllib.parse.urlsplit(v["url"]).hostname or "").endswith("." + host)
+                          for host in ("cdninstagram.com", "fbcdn.net"))]
+        if videos:
+            best = max(videos, key=lambda v: (v.get("height") or 0, v.get("width") or 0))
+            return best["url"]
+    if posts:
+        raise RuntimeError("Threads did not expose a downloadable video for this post. "
+                           "If it quotes another video, open the original video post and share that link instead. "
+                           "Private or unavailable attachments cannot be downloaded.")
+    raise RuntimeError("Threads did not expose this post publicly. It may be private, deleted, "
+                       "or temporarily unavailable; no unrelated video was downloaded.")
+
+
+def resolve_threads(url):
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.hostname not in {"threads.com", "www.threads.com", "threads.net", "www.threads.net"}:
+        return url
+    match = re.fullmatch(r"/(?:@[^/]+/post|t)/([A-Za-z0-9_-]+)/?", parsed.path)
+    if not match:
+        raise RuntimeError("Please share the original Threads post link (@user/post/...), not a profile or short link.")
+    clean = urllib.parse.urlunsplit(("https", "www.threads.com", parsed.path, "", ""))
+    request = urllib.request.Request(clean, headers={
+        "User-Agent": "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            page = response.read(8 * 1024 * 1024 + 1)
+        if len(page) > 8 * 1024 * 1024:
+            raise RuntimeError("Threads returned an oversized page")
+    except (urllib.error.URLError, TimeoutError) as exc:
+        raise RuntimeError("Could not read the public Threads post; please try again later.") from exc
+    return threads_media(page.decode("utf-8", errors="replace"), match.group(1))
+
+
 def download(url, start, end, workdir):
     """Return (path, filename). Raises RuntimeError with a short message."""
+    url = resolve_threads(url)
     cmd = [YTDLP, "--no-playlist", "--no-progress", "-f", FORMAT,
            "--merge-output-format", "mp4",
            "-o", os.path.join(workdir, "out.%(ext)s"),
