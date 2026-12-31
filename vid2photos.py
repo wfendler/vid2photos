@@ -30,6 +30,9 @@ PORT = int(os.environ.get("VID2PHOTOS_PORT", "7201"))
 HOST = os.environ.get("VID2PHOTOS_HOST", "127.0.0.1")
 TOKEN_FILE = os.path.expanduser(os.environ.get("VID2PHOTOS_TOKEN_FILE", "~/.config/vid2photos/token"))
 MAX_HEIGHT = os.environ.get("VID2PHOTOS_MAX_HEIGHT", "1080")
+# Embed title + source URL into served MP4s so a saved video stays traceable
+# to its post. Set VID2PHOTOS_EMBED_SOURCE=0 to serve files untouched.
+EMBED_SOURCE = os.environ.get("VID2PHOTOS_EMBED_SOURCE", "1") != "0"
 DL_TIMEOUT = 600  # seconds; a long YouTube video at 1080p fits comfortably
 MAX_ITEMS = 35  # cap multi-item posts to keep response time and zip size bounded
 MAX_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB ceiling per request to bound temp disk use
@@ -230,6 +233,35 @@ def to_mp4(path, workdir):
             out = fixed
             if not is_mp4(out):
                 raise RuntimeError("output is not a verified MP4 container")
+    return out
+
+
+def embed_source_metadata(path, workdir, title, source_url):
+    """Return a copy of an MP4 carrying its title and source URL as metadata.
+
+    Stream-copy only (no re-encode). Any failure returns the original path:
+    provenance is a nicety, never a reason to fail a download. The URL goes
+    in the file the user asked for, never in the logs.
+    """
+    meta = []
+    if title and not re.fullmatch(r"\S+ post", title):
+        meta += ["-metadata", f"title={title}"]
+    if source_url:
+        meta += ["-metadata", f"comment={source_url}",
+                 "-metadata", f"description={source_url}"]
+    if not meta:
+        return path
+    tagged_dir = os.path.join(workdir, "tagged")
+    os.makedirs(tagged_dir, exist_ok=True)
+    out = _unique_path(tagged_dir, os.path.basename(path))
+    try:
+        p = run([FFMPEG, "-y", "-v", "error", "-i", path,
+                 "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
+                 *meta, "-movflags", "+faststart", "-f", "mp4", out])
+    except OSError:
+        return path
+    if p.returncode != 0 or not is_mp4(out):
+        return path
     return out
 
 
@@ -847,7 +879,7 @@ def _fetch_ytdlp_v2(url, start, end, workdir):
     return paths, title
 
 
-def fetch(url, start, end, workdir):
+def _fetch(url, start, end, workdir):
     """Return (paths_in_order, title, expected_count) for v2."""
     url = clean_url(url)
     parsed = urllib.parse.urlsplit(url)
@@ -943,6 +975,19 @@ def _probe_gallery_dl(url, timeout=60):
     raise RuntimeError(f"gallery-dl probe failed:\n{tail}" if tail else "gallery-dl probe returned no items")
 
 
+def fetch(url, start, end, workdir):
+    """_fetch, plus source provenance embedded in every served MP4."""
+    paths, title, expected = _fetch(url, start, end, workdir)
+    if EMBED_SOURCE:
+        source_url = clean_url(url)
+        paths = [
+            embed_source_metadata(p, workdir, title, source_url)
+            if p.lower().endswith(".mp4") else p
+            for p in paths
+        ]
+    return paths, title, expected
+
+
 def _probe_ytdlp(url, timeout=60):
     cmd = [ytdlp_bin(), "--no-playlist", "--no-progress", "--simulate",
            "--playlist-items", "1", "-f", FORMAT, "--print", "%(vcodec)s", url]
@@ -1028,6 +1073,8 @@ def download(url, start, end, workdir):
     suffix = ""
     if start is not None or end is not None:
         suffix = f" ({start or 0}s-{end if end is not None else 'end'}s)"
+    if EMBED_SOURCE:
+        out = embed_source_metadata(out, workdir, title + suffix, clean_url(url))
     return out, safe_filename(title + suffix) + ".mp4"
 
 
