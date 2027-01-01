@@ -32,6 +32,7 @@ Configuration uses environment variables:
 | `VID2PHOTOS_PORT` | `7201` | HTTP port |
 | `VID2PHOTOS_TOKEN_FILE` | `~/.config/vid2photos/token` | Existing bearer token file |
 | `VID2PHOTOS_MAX_HEIGHT` | `1080` | Preferred video download height |
+| `VID2PHOTOS_EMBED_SOURCE` | `1` | Put the post's link and title into every MP4; `0` serves files untouched |
 | `VID2PHOTOS_FAILURES_FILE` | *(unset)* | Optional path to a `0600` JSON-lines log of failed `v=2` requests (off by default; stores the requested URL and first 300 chars of the error, capped at 50 entries / 30 days) |
 | `VID2PHOTOS_TOOLS_ROOT` | `~/.local/share/vid2photos` | Root directory for `update_tools.py` (`envs/` virtualenvs and `current` symlink) |
 | `VID2PHOTOS_UV` | `/opt/homebrew/bin/uv` | `uv` executable used by `update_tools.py` |
@@ -50,6 +51,7 @@ A phone cannot reach the Mac's loopback address. For a trusted private network, 
   - Logs record only the host, backend, item counts, byte size, and elapsed seconds—never the URL, title, or raw tool error text.
 - `GET /dl?url=<percent-encoded-page-url>` (without `v`): single-video MP4 download returning `video/mp4`. Any other `v` value returns `400`.
 - Add `s=<seconds>` and/or `e=<seconds>` for an optional clip. Values must be finite and nonnegative; end must exceed start when both are provided. Clips work on single videos only; images and multi-item posts return an error.
+- Every MP4 carries the post's link as its Photos caption (shown in Info), plus `title` and `comment` tags for other players. The link is saved without login details, share tracking, or signatures. It is a stream copy that keeps the creation date, HDR, and audio tracks; if it fails, the file is served untouched. Photos and GIFs are not tagged. Anyone who receives the original file can read the link.
 - Send `Authorization: Bearer YOUR_LOCAL_TOKEN`. The header is the only accepted credential; a `token` query parameter is ignored and the request gets `401`, so the token never lands in URLs, client history, or proxy logs.
 
 Errors return plain text with filename `error.txt` (`400` invalid input, `401` authentication, `502` download/conversion failure, `504` timeout). Error details sent to the authenticated client may include upstream diagnostics. HTTP access/parser-error logging is suppressed. Temporary files are removed after the response; the client must save the returned media.
