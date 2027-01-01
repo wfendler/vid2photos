@@ -819,5 +819,103 @@ class PartialAndRoutingTests(unittest.TestCase):
             embed.assert_not_called()
 
 
+class EmbedSourceTests(unittest.TestCase):
+    URL = 'https://www.instagram.com/reel/abc/?igsh=me'
+    LINK = 'https://www.instagram.com/reel/abc/'
+    MOOV = b'\x00\x00\x00\x10moovINDEX...'
+    MDAT = b'\x00\x00\x00\x01mdat\x00\x00\x00\x00\x00\x00\x00\x14DATA'
+
+    def embed(self, run=None, title='Title', url=URL, mp4_ok=True, written=None):
+        """Return (file bytes after embedding, ffmpeg command or None)."""
+        seen = []
+
+        def fake_run(cmd, timeout=app.DL_TIMEOUT):
+            seen.append(cmd)
+            pathlib.Path(cmd[-1]).write_bytes(MP4_BYTES + self.MDAT + self.MOOV if written is None else written)
+            if run:
+                return run(cmd)
+            return SimpleNamespace(returncode=0, stdout='', stderr='')
+
+        with tempfile.TemporaryDirectory() as d:
+            path = pathlib.Path(d, 'v.mp4')
+            path.write_bytes(b'original')
+            with patch.object(app, 'run', side_effect=fake_run), patch.object(app, 'is_mp4', return_value=mp4_ok):
+                app.embed_source_metadata(str(path), title, url)
+            self.assertEqual(os.listdir(d), ['v.mp4'])
+            return path.read_bytes(), (seen or [None])[0]
+
+    def test_caption_lands_in_the_index_and_media_stays_put(self):
+        data, cmd = self.embed(title='A\nlong  title')
+        head = MP4_BYTES + self.MDAT
+        self.assertTrue(data.startswith(head))
+        moov = data[len(head):]
+        self.assertEqual(int.from_bytes(moov[:4], 'big'), len(moov))
+        self.assertEqual(moov[4:16], self.MOOV[4:])
+        self.assertIn(b'com.apple.quicktime.description', moov)
+        self.assertTrue(moov.endswith(self.LINK.encode()))
+        self.assertIn('title=A long title', cmd)
+        self.assertIn(f'comment={self.LINK}', cmd)
+        self.assertEqual(cmd[cmd.index('-map_metadata') + 1], '0')
+
+    def test_any_failure_leaves_the_original(self):
+        def raises(exc):
+            def run(cmd):
+                raise exc
+            return run
+        cases = {
+            'missing binary': {'run': raises(FileNotFoundError())},
+            'timeout': {'run': raises(subprocess.TimeoutExpired('ffmpeg', 1))},
+            'NUL in title': {'run': raises(ValueError('embedded null byte'))},
+            'ffmpeg error': {'run': lambda cmd: SimpleNamespace(returncode=1, stdout='', stderr='')},
+            'not an mp4': {'mp4_ok': False},
+            'index not last': {'written': MP4_BYTES + self.MOOV + self.MDAT},
+            'cut off': {'written': MP4_BYTES + self.MDAT + self.MOOV[:-3]},
+            'empty': {'written': b''},
+            'bad url': {'url': 'https://[private'},
+        }
+        for name, kwargs in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.embed(**kwargs)[0], b'original')
+
+    def test_source_link_drops_tracking_and_credentials(self):
+        for url, expected in {
+            self.URL: self.LINK,
+            'https://x.com/a/status/1?s=46&t=me': 'https://x.com/a/status/1',
+            'https://www.youtube.com/watch?v=abc&si=me&t=9': 'https://www.youtube.com/watch?v=abc',
+            'https://www.facebook.com/permalink.php?story_fbid=1&id=2&mibextid=me':
+                'https://www.facebook.com/permalink.php?story_fbid=1&id=2',
+            'https://u:p@example.com:8443/v?video=7&author=x&utm_source=a&access_token=b&sig=c#token=d':
+                'https://example.com:8443/v?video=7&author=x',
+        }.items():
+            with self.subTest(url):
+                self.assertEqual(app.source_link(url), expected)
+
+    def test_fetch_tags_videos_only_and_skips_the_placeholder_title(self):
+        for title, expected in (('threads.com post', ''), ('Blog post', 'Blog post')):
+            with patch.object(app, '_fetch', return_value=(['a.jpg', 'b.mp4'], title, 2)), \
+                    patch.object(app, 'embed_source_metadata') as embed:
+                self.assertEqual(app.fetch('https://www.threads.com/@a/post/B', None, None, '/nowhere'),
+                                 (['a.jpg', 'b.mp4'], title, 2))
+            embed.assert_called_once_with('b.mp4', expected, 'https://www.threads.com/@a/post/B')
+
+    def test_embedding_can_be_turned_off(self):
+        with patch.object(app, '_fetch', return_value=(['b.mp4'], 'T', 1)), \
+                patch.object(app, 'EMBED_SOURCE', False), patch.object(app, 'embed_source_metadata') as embed:
+            app.fetch(self.URL, None, None, '/nowhere')
+        embed.assert_not_called()
+
+    def test_old_route_saves_the_threads_post_not_the_media_address(self):
+        post = 'https://www.threads.com/@a/post/B'
+        with tempfile.TemporaryDirectory() as d:
+            pathlib.Path(d, 'out.mp4').write_bytes(MP4_BYTES)
+            pathlib.Path(d, 'title.txt').write_text('AQMfile')
+            with patch.object(app, 'resolve_threads', return_value='https://scontent.cdninstagram.com/v.mp4?oh=x'), \
+                    patch.object(app, 'run', return_value=SimpleNamespace(returncode=0, stdout='', stderr='')), \
+                    patch.object(app, 'to_mp4', side_effect=lambda path, workdir: path), \
+                    patch.object(app, 'embed_source_metadata') as embed:
+                app.download(post, None, None, d)
+        embed.assert_called_once_with(os.path.join(d, 'out.mp4'), '', post)
+
+
 if __name__ == "__main__":
     unittest.main()

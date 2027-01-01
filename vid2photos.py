@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import socketserver
+import struct
 import subprocess
 import sys
 import tempfile
@@ -30,10 +31,11 @@ PORT = int(os.environ.get("VID2PHOTOS_PORT", "7201"))
 HOST = os.environ.get("VID2PHOTOS_HOST", "127.0.0.1")
 TOKEN_FILE = os.path.expanduser(os.environ.get("VID2PHOTOS_TOKEN_FILE", "~/.config/vid2photos/token"))
 MAX_HEIGHT = os.environ.get("VID2PHOTOS_MAX_HEIGHT", "1080")
-# Embed title + source URL into served MP4s so a saved video stays traceable
-# to its post. Set VID2PHOTOS_EMBED_SOURCE=0 to serve files untouched.
+# Put the post's link into served MP4s as their Photos caption, so a saved video
+# stays traceable. Set VID2PHOTOS_EMBED_SOURCE=0 to serve files untouched.
 EMBED_SOURCE = os.environ.get("VID2PHOTOS_EMBED_SOURCE", "1") != "0"
 DL_TIMEOUT = 600  # seconds; a long YouTube video at 1080p fits comfortably
+EMBED_TIMEOUT = 120  # seconds; a stream copy of a 2 GiB file takes a few
 MAX_ITEMS = 35  # cap multi-item posts to keep response time and zip size bounded
 MAX_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB ceiling per request to bound temp disk use
 
@@ -64,6 +66,16 @@ X_HOSTS = {
     "x.com", "www.x.com", "mobile.x.com", "m.x.com",
     "twitter.com", "www.twitter.com", "mobile.twitter.com", "m.twitter.com",
 }
+# On these sites the path and these parameters identify a post; the rest is tracking.
+POST_SITES = (
+    "youtube.com", "youtu.be", "instagram.com", "threads.com", "threads.net", "facebook.com", "fb.watch",
+    "x.com", "twitter.com", "tiktok.com", "pinterest.com", "pin.it", "bsky.app",
+)
+POST_QUERY_KEYS = {"v", "id", "fbid", "story_fbid"}
+# Elsewhere a parameter may name the video, so drop only tracking and credentials.
+PRIVATE_QUERY_KEY = re.compile(
+    r"^utm_|clid$|^igsh|^(si|ref|ref_src|mc_eid|key|sid|jwt|e?mail)$|token|secret|passw|session|credential"
+    r"|signature|api_?key|^x-amz-|(^|[_-])(sig|o?auth)($|[_-])", re.I)
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".avif")
 
 _last_via = threading.local()
@@ -236,33 +248,85 @@ def to_mp4(path, workdir):
     return out
 
 
-def embed_source_metadata(path, workdir, title, source_url):
-    """Return a copy of an MP4 carrying its title and source URL as metadata.
+def _box(kind, *parts):
+    body = b"".join(parts)
+    return struct.pack(">I4s", 8 + len(body), kind) + body
 
-    Stream-copy only (no re-encode). Any failure returns the original path:
-    provenance is a nicety, never a reason to fail a download. The URL goes
-    in the file the user asked for, never in the logs.
+
+def _add_photos_caption(path, caption):
+    """Append a QuickTime description key, which Photos reads as the caption, to an MP4.
+
+    ffmpeg cannot write it where Photos looks (moov/meta), and Photos ignores the
+    box if it has the version field ISO files normally use. The index (moov)
+    must be the last box, so growing it leaves every media offset valid.
     """
-    meta = []
-    if title and not re.fullmatch(r"\S+ post", title):
-        meta += ["-metadata", f"title={title}"]
-    if source_url:
-        meta += ["-metadata", f"comment={source_url}",
-                 "-metadata", f"description={source_url}"]
-    if not meta:
-        return path
-    tagged_dir = os.path.join(workdir, "tagged")
-    os.makedirs(tagged_dir, exist_ok=True)
-    out = _unique_path(tagged_dir, os.path.basename(path))
+    meta = _box(
+        b"meta",
+        _box(b"hdlr", bytes(8), b"mdta", bytes(13)),
+        _box(b"keys", struct.pack(">II", 0, 1), _box(b"mdta", b"com.apple.quicktime.description")),
+        _box(b"ilst", _box(struct.pack(">I", 1),
+                           _box(b"data", struct.pack(">II", 1, 0), caption.encode("utf-8")))),
+    )
+    with open(path, "r+b") as f:
+        end = f.seek(0, os.SEEK_END)
+        pos = size = 0
+        kind = b""
+        while pos + size < end:
+            pos += size
+            f.seek(pos)
+            size, kind = struct.unpack(">I4s", f.read(8))
+            if size == 1:
+                size = struct.unpack(">Q", f.read(8))[0]
+            if size < 8:
+                raise ValueError("unexpected MP4 layout")
+        if kind != b"moov" or pos + size != end:
+            raise ValueError("unexpected MP4 layout")
+        f.seek(end)
+        f.write(meta)
+        f.seek(pos)
+        f.write(struct.pack(">I", size + len(meta)))
+
+
+def source_link(url):
+    """The post's link without login details, share tracking or signatures."""
+    parsed = urllib.parse.urlsplit(clean_url(url))
+    host = (parsed.hostname or "").lower()
+    known = any(host == site or host.endswith("." + site) for site in POST_SITES)
+    query = [
+        (key, value) for key, value in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+        if (key in POST_QUERY_KEYS if known else not PRIVATE_QUERY_KEY.search(key))
+    ]
+    return urllib.parse.urlunsplit((
+        parsed.scheme, parsed.netloc.rpartition("@")[2], parsed.path, urllib.parse.urlencode(query), ""))
+
+
+def embed_source_metadata(path, title, url):
+    """Put the post's link (as the Photos caption) and title into an MP4, in place.
+
+    Stream copy only. On any failure the file stays as it was: provenance is a
+    nicety, never a reason to fail a download. Nothing is logged.
+    """
+    out = f"{path}.tagged"
     try:
+        link = source_link(url)
+        title = " ".join((title or "").split())[:200]
+        tags = ["-metadata", f"comment={link}"]
+        if title:
+            tags += ["-metadata", f"title={title}"]
+        # Keep what a plain copy drops: the creation date (-map_metadata 0)
+        # and the Dolby Vision configuration (-strict unofficial).
         p = run([FFMPEG, "-y", "-v", "error", "-i", path,
-                 "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
-                 *meta, "-movflags", "+faststart", "-f", "mp4", out])
-    except OSError:
-        return path
-    if p.returncode != 0 or not is_mp4(out):
-        return path
-    return out
+                 "-map", "0:v:0", "-map", "0:a?", "-map_metadata", "0", "-c", "copy",
+                 *tags, "-strict", "unofficial", "-f", "mp4", out], EMBED_TIMEOUT)
+        if p.returncode == 0:
+            _add_photos_caption(out, link)
+            if is_mp4(out):
+                os.replace(out, path)
+    except (OSError, ValueError, struct.error, subprocess.SubprocessError):
+        pass
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(out)
 
 
 def safe_filename(title, default="video"):
@@ -976,15 +1040,14 @@ def _probe_gallery_dl(url, timeout=60):
 
 
 def fetch(url, start, end, workdir):
-    """_fetch, plus source provenance embedded in every served MP4."""
+    """_fetch, plus the post's link embedded in every MP4."""
     paths, title, expected = _fetch(url, start, end, workdir)
     if EMBED_SOURCE:
-        source_url = clean_url(url)
-        paths = [
-            embed_source_metadata(p, workdir, title, source_url)
-            if p.lower().endswith(".mp4") else p
-            for p in paths
-        ]
+        host = (urllib.parse.urlsplit(clean_url(url)).hostname or "").lower()
+        real_title = "" if title == f"{host.removeprefix('www.')} post" else title
+        for path in paths:
+            if path.lower().endswith(".mp4"):
+                embed_source_metadata(path, real_title, url)
     return paths, title, expected
 
 
@@ -1042,6 +1105,7 @@ def probe(url, timeout=60):
 
 def download(url, start, end, workdir):
     """Return (path, filename). Raises RuntimeError with a short message."""
+    post_url = url
     url = resolve_threads(url)
     cmd = [ytdlp_bin(), "--no-playlist", "--no-progress", "-f", FORMAT,
            "--merge-output-format", "mp4",
@@ -1074,7 +1138,8 @@ def download(url, start, end, workdir):
     if start is not None or end is not None:
         suffix = f" ({start or 0}s-{end if end is not None else 'end'}s)"
     if EMBED_SOURCE:
-        out = embed_source_metadata(out, workdir, title + suffix, clean_url(url))
+        # A resolved Threads link is a media address; its "title" is a file name.
+        embed_source_metadata(out, title + suffix if url == post_url else "", post_url)
     return out, safe_filename(title + suffix) + ".mp4"
 
 
